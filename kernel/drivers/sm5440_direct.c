@@ -247,7 +247,7 @@ struct sm5440_direct {
 	int target_ma;
 	unsigned int pps_ticks;
 	unsigned int refresh_misses;
-	int last_start_err;
+	bool start_failed;
 	bool active;
 };
 
@@ -587,20 +587,20 @@ static void sm5440_work(struct work_struct *work)
 			/* Unplugged: the next source gets its own log line. */
 			if (sm5440_psy_get(sm->tcpm,
 					   POWER_SUPPLY_PROP_ONLINE) <= 0)
-				sm->last_start_err = 0;
+				sm->start_failed = false;
 			delay = msecs_to_jiffies(SM5440_RETRY_MS);
 			goto out;
 		}
 		ret = sm5440_start(sm);
 		if (ret) {
-			/* Once per cause, not every 30 s for a whole charge. */
-			if (ret != sm->last_start_err)
+			/* Once per streak, not every 30 s for a whole charge. */
+			if (!sm->start_failed)
 				dev_warn(sm->dev,
 					 "direct-charge start failed: %d\n",
 					 ret);
 			delay = msecs_to_jiffies(SM5440_RETRY_MS);
 		}
-		sm->last_start_err = ret;
+		sm->start_failed = ret;
 		goto out;
 	}
 
