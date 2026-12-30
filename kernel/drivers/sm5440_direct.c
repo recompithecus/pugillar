@@ -53,6 +53,13 @@
 #define SM5440_INITIAL_IBUS_MA		3000
 
 /*
+ * How many PPS refreshes in a row may meet a busy port.  A refresh goes out
+ * about every two seconds and a source waits at least ten for it, so three
+ * misses leave time for one more try.
+ */
+#define SM5440_MAX_REFRESH_MISSES	3
+
+/*
  * What the loop aims for at the pump's input; the pack gets about twice this.
  * The chip's own limit above is the hard ceiling and stays well clear of it.
  */
@@ -132,8 +139,8 @@ static int sm5440_target_ibus(void)
  * adapter was in current limit and pushing the voltage from there only made it
  * fold back.  The loop's own floor is about 700 mV above twice the pack, which
  * at the measured 0.17 ohm is around 4.1 A, so the driver already wanted more
- * than it was asking for.  TCPM adds no limit of its own -- it clamps the
- * request to what the source advertises, and this one advertises 5 A.
+ * than it was asking for.  This source advertises 5 A; for one that offers
+ * less, sm5440_fit_request() asks for what it has.
  *
  * Swept on the hardware at 41-44 % charge, 20 s per step, EP-T4510 and its
  * own cable:
@@ -174,6 +181,15 @@ static int sm5440_pps_op_curr(void)
 		       SM5440_PPS_OP_CURR_MAX_MA);
 }
 
+/* The lowest bus voltage the driver asks for, whatever the pack is at. */
+#define SM5440_MIN_PPS_MV		8200
+
+/* What TCPM's 15 W minimum needs at a given voltage, in 50 mA steps. */
+static int sm5440_floor_ma(int target_mv)
+{
+	return DIV_ROUND_UP(DIV_ROUND_UP(15000000, target_mv), 50) * 50;
+}
+
 /*
  * What to ask for in the Request, at a given bus voltage.  The knob decides,
  * but never below the current the 15 W floor needs at that voltage, rounded to
@@ -181,10 +197,29 @@ static int sm5440_pps_op_curr(void)
  */
 static int sm5440_request_ma(int target_mv)
 {
-	int floor_ma = DIV_ROUND_UP(DIV_ROUND_UP(15000000, target_mv), 50) * 50;
-
-	return max(sm5440_pps_op_curr(), floor_ma);
+	return max(sm5440_pps_op_curr(), sm5440_floor_ma(target_mv));
 }
+
+/*
+ * Fit a Request to the PPS profile in use, in the steps the message can
+ * express.  A profile the pump cannot run on is refused, not squeezed: one
+ * that ends below min_mv would lose the headroom that keeps REVBLK away, and
+ * one that cannot carry the 15 W floor over the whole voltage range would be
+ * refused by TCPM as soon as the pack sags.  The switching charger does as
+ * well on those.
+ */
+static int sm5440_fit_request(int max_mv, int max_ma, int min_mv, int *mv,
+			      int *ma)
+{
+	if (max_mv < min_mv || max_ma < sm5440_floor_ma(SM5440_MIN_PPS_MV))
+		return -ERANGE;
+
+	*mv = rounddown(min(*mv, max_mv), 20);
+	*ma = rounddown(min(sm5440_request_ma(*mv), max_ma), 50);
+
+	return 0;
+}
+
 /*
  * Headroom above twice the pack, and it has to survive the cable.  At 1.8 A the
  * adapter and lead give up about 400 mV, so a nominal 700 left roughly 290 mV
@@ -211,6 +246,8 @@ struct sm5440_direct {
 	int target_mv;
 	int target_ma;
 	unsigned int pps_ticks;
+	unsigned int refresh_misses;
+	int last_start_err;
 	bool active;
 };
 
@@ -288,38 +325,57 @@ static int sm5440_psy_set(struct power_supply *psy,
 	return power_supply_set_property(psy, prop, &val);
 }
 
-static int sm5440_request_pps(struct sm5440_direct *sm, int mv, int ma)
+/*
+ * Send one Request, inside what the source offers.  TCPM refuses a current
+ * above the PPS profile with -EINVAL, and 3 A is a common limit.  It reports
+ * the profile's limits only while PPS is active and may move to another
+ * profile later, so they are read for every Request.
+ *
+ * On return *mv and *ma hold what was asked for.
+ */
+static int sm5440_send_request(struct sm5440_direct *sm, int min_mv, int *mv,
+			       int *ma)
+{
+	int max_ua, max_uv, online;
+	int ret;
+
+	online = sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_ONLINE);
+	if (online != 2)
+		return online < 0 ? online : -ENOLINK;
+	max_uv = sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_VOLTAGE_MAX);
+	if (max_uv < 0)
+		return max_uv;
+	max_ua = sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_CURRENT_MAX);
+	if (max_ua < 0)
+		return max_ua;
+
+	ret = sm5440_fit_request(max_uv / 1000, max_ua / 1000, min_mv, mv, ma);
+	if (ret)
+		return ret;
+
+	ret = sm5440_psy_set(sm->tcpm, POWER_SUPPLY_PROP_CURRENT_NOW,
+			     *ma * 1000);
+	if (ret)
+		return ret;
+
+	return sm5440_psy_set(sm->tcpm, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+			      *mv * 1000);
+}
+
+static int sm5440_request_pps(struct sm5440_direct *sm, int *mv, int *ma)
 {
 	int ret;
 
 	ret = sm5440_psy_set(sm->tcpm, POWER_SUPPLY_PROP_ONLINE, 2);
 	if (ret)
 		return ret;
-	ret = sm5440_psy_set(sm->tcpm, POWER_SUPPLY_PROP_CURRENT_NOW,
-			      ma * 1000);
-	if (ret)
-		goto fixed;
-	ret = sm5440_psy_set(sm->tcpm, POWER_SUPPLY_PROP_VOLTAGE_NOW,
-			      mv * 1000);
-	if (!ret)
-		return 0;
 
-fixed:
-	sm5440_psy_set(sm->tcpm, POWER_SUPPLY_PROP_ONLINE, 1);
+	/* The voltage asked for at start is already the least that works. */
+	ret = sm5440_send_request(sm, *mv, mv, ma);
+	if (ret)
+		sm5440_psy_set(sm->tcpm, POWER_SUPPLY_PROP_ONLINE, 1);
+
 	return ret;
-}
-
-static int sm5440_refresh_pps(struct sm5440_direct *sm)
-{
-	int ret;
-
-	ret = sm5440_psy_set(sm->tcpm, POWER_SUPPLY_PROP_CURRENT_NOW,
-			     sm->target_ma * 1000);
-	if (ret)
-		return ret;
-
-	return sm5440_psy_set(sm->tcpm, POWER_SUPPLY_PROP_VOLTAGE_NOW,
-			      sm->target_mv * 1000);
 }
 
 static void sm5440_restore_switching(struct sm5440_direct *sm)
@@ -409,7 +465,7 @@ static int sm5440_target_mv(int battery_uv)
 	int mv = DIV_ROUND_UP((battery_uv / 1000) * 2 +
 			      SM5440_INITIAL_HEADROOM_MV, 20) * 20;
 
-	return clamp(mv, 8200, 10500);
+	return clamp(mv, SM5440_MIN_PPS_MV, 10500);
 }
 
 static int sm5440_start(struct sm5440_direct *sm)
@@ -426,7 +482,6 @@ static int sm5440_start(struct sm5440_direct *sm)
 		return battery_uv;
 
 	target_mv = sm5440_target_mv(battery_uv);
-	target_ma = sm5440_request_ma(target_mv);
 
 	/*
 	 * Open the SM5714 switching path while VBUS is still at its safe fixed
@@ -440,7 +495,7 @@ static int sm5440_start(struct sm5440_direct *sm)
 	if (ret)
 		goto restore;
 
-	ret = sm5440_request_pps(sm, target_mv, target_ma);
+	ret = sm5440_request_pps(sm, &target_mv, &target_ma);
 	if (ret)
 		goto restore;
 
@@ -494,6 +549,7 @@ static int sm5440_start(struct sm5440_direct *sm)
 	sm->target_mv = target_mv;
 	sm->target_ma = target_ma;
 	sm->pps_ticks = 0;
+	sm->refresh_misses = 0;
 	dev_info(sm->dev, "direct charge started: PPS %d mV/%d mA\n",
 		 target_mv, target_ma);
 	return 0;
@@ -528,14 +584,23 @@ static void sm5440_work(struct work_struct *work)
 
 	if (!sm->active) {
 		if (!sm5440_eligible(sm)) {
+			/* Unplugged: the next source gets its own log line. */
+			if (sm5440_psy_get(sm->tcpm,
+					   POWER_SUPPLY_PROP_ONLINE) <= 0)
+				sm->last_start_err = 0;
 			delay = msecs_to_jiffies(SM5440_RETRY_MS);
 			goto out;
 		}
 		ret = sm5440_start(sm);
 		if (ret) {
-			dev_warn(sm->dev, "direct-charge start failed: %d\n", ret);
+			/* Once per cause, not every 30 s for a whole charge. */
+			if (ret != sm->last_start_err)
+				dev_warn(sm->dev,
+					 "direct-charge start failed: %d\n",
+					 ret);
 			delay = msecs_to_jiffies(SM5440_RETRY_MS);
 		}
+		sm->last_start_err = ret;
 		goto out;
 	}
 
@@ -546,6 +611,8 @@ static void sm5440_work(struct work_struct *work)
 	 * seconds and the resulting VBUS step tripped REVBLK.
 	 */
 	if (++sm->pps_ticks >= 2) {
+		int last_mv = sm->target_mv;
+		int min_mv = sm->target_mv;
 		int want;
 
 		sm->pps_ticks = 0;
@@ -591,18 +658,30 @@ static void sm5440_work(struct work_struct *work)
 			 * little current the loop thinks it needs.
 			 */
 			sm->target_mv = clamp(sm->target_mv, floor_mv, ceil_mv);
-
-			/*
-			 * The Request carries the operating current too, and
-			 * this is the only place it is re-sent.  Recomputing it
-			 * here is what lets the knob take effect on a live
-			 * session instead of only at the next start.
-			 */
-			sm->target_ma = sm5440_request_ma(sm->target_mv);
+			min_mv = floor_mv;
 		}
 
-		ret = sm5440_refresh_pps(sm);
-		if (ret) {
+		/*
+		 * The Request carries the operating current too, and this is
+		 * the only place it is re-sent.  Recomputing it here is what
+		 * lets the knob take effect on a live session instead of only
+		 * at the next start.
+		 */
+		ret = sm5440_send_request(sm, min_mv, &sm->target_mv,
+					  &sm->target_ma);
+		if (!ret) {
+			sm->refresh_misses = 0;
+		} else if (ret == -EAGAIN &&
+			   sm->refresh_misses < SM5440_MAX_REFRESH_MISSES) {
+			/*
+			 * The port was busy with another PD exchange.  The
+			 * contract outlives a missed refresh, so keep the
+			 * session and try again on the next one, from the
+			 * voltage the source still has.
+			 */
+			sm->refresh_misses++;
+			sm->target_mv = last_mv;
+		} else {
 			dev_warn(sm->dev, "failed to refresh PPS: %d\n", ret);
 			sm5440_restore_switching(sm);
 			delay = msecs_to_jiffies(SM5440_RETRY_MS);
